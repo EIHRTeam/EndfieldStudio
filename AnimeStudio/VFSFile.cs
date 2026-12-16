@@ -210,8 +210,16 @@ namespace AnimeStudio
 
                 if ((compressionType & 0x80) != 0)
                 {
-                    // 受保护块：密文占位，按声明大小零填充，保证后续块与节点偏移正确。
-                    // 落在该区间内的对象导出后是空白，属于预期行为。
+                    // 已知种子的 0x85 块：XOR 层（替代 type-5 的 AES）+ LZ4Inv，长度必须精确。
+                    if (compressionType == 0x85 && VFSUtils.IsKnown0x80Seed(blockInfo.extra)
+                        && blockInfo.compressedSize <= VFSUtils.Vfs0x80MaxCompressedSize)
+                    {
+                        Decode0x80Block(reader, blocksStream, blockInfo);
+                        continue;
+                    }
+                    // 未知种子/格式：按声明大小零填充，保证后续块与节点偏移正确。
+                    // 落在该区间内的对象导出后是空白；新种子需要另行恢复参数。
+                    Logger.Warning($"Unsupported VFS 0x80 block: flags 0x{compressionType:X2}, seed 0x{blockInfo.extra:X8}, {blockInfo.compressedSize} bytes; zero-filled");
                     protectedBlocks++;
                     var protectedSize = (int)blockInfo.uncompressedSize;
                     if (protectedSize > 0)
@@ -282,7 +290,40 @@ namespace AnimeStudio
             }
             if (protectedBlocks > 0)
             {
-                Logger.Warning($"VFS bundle has {protectedBlocks}/{m_BlocksInfo.Count} protected (0x80) blocks; objects inside them are unavailable");
+                Logger.Warning($"VFS bundle has {protectedBlocks}/{m_BlocksInfo.Count} undecodable 0x80 blocks; objects inside them are unavailable");
+            }
+        }
+
+        private static void Decode0x80Block(FileReader reader, Stream blocksStream, BundleFile.StorageBlock blockInfo)
+        {
+            var compressedSize = (int)blockInfo.compressedSize;
+            var uncompressedSize = (int)blockInfo.uncompressedSize;
+            var compressedBytes = ArrayPool<byte>.Shared.Rent(compressedSize);
+            var uncompressedBytes = ArrayPool<byte>.Shared.Rent(uncompressedSize);
+            try
+            {
+                var compressed = compressedBytes.AsSpan(0, compressedSize);
+                var uncompressed = uncompressedBytes.AsSpan(0, uncompressedSize);
+                reader.BaseStream.ReadExactly(compressed);
+                if (!VFSUtils.Decrypt0x80Block(compressed, blockInfo.extra))
+                    throw new IOException($"VFS 0x80 seed 0x{blockInfo.extra:X8} rejected");
+                int written;
+                try
+                {
+                    written = LZ4Inv.Instance.Decompress(compressed, uncompressed);
+                }
+                catch (Exception e) when (e is not IOException)
+                {
+                    throw new IOException($"VFS 0x80 block decode failed (seed 0x{blockInfo.extra:X8}): {e.Message}", e);
+                }
+                if (written != uncompressedSize)
+                    throw new IOException($"VFS 0x80 block decoded {written} bytes but expected {uncompressedSize} (seed 0x{blockInfo.extra:X8})");
+                blocksStream.Write(uncompressed);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(compressedBytes, true);
+                ArrayPool<byte>.Shared.Return(uncompressedBytes, true);
             }
         }
 

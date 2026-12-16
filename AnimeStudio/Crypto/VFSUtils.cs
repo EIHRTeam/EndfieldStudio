@@ -224,11 +224,16 @@ namespace AnimeStudio
                         break;
                 }
 
-                // 1.7.2：flags 带 0x80 的块在索引里多一个 uint32；其数据区是受保护加密块。
+                // 1.7.2：flags 带 0x80 的块在索引里多一个 little-endian uint32（种子）。
+                // 块记录本身是大端，这个字段是例外；目前已知两个种子：
+                // 0x0BDDC1B0 / 0x0BDDC9B0，各自选择一套密钥表。
                 uint extra = 0;
                 if ((flags & 0x80) != 0)
                 {
+                    var original = reader.Endian;
+                    reader.Endian = EndianType.LittleEndian;
                     extra = reader.ReadUInt32();
+                    reader.Endian = original;
                 }
 
                 blocks.Add(new BundleFile.StorageBlock
@@ -427,6 +432,77 @@ namespace AnimeStudio
         private static uint BitConcat(ushort a, ushort b) => ((uint)a << 16) | (uint)b;
         private static ulong BitConcat(uint a, uint b) => ((ulong)a << 32) | (ulong)b;
         private static ushort RotateLeft(ushort value, int count) => (ushort)((value << count) | (value >> (16 - count)));
+
+        // ── 0x80 块（flags = 0x85）────────────────────────────────────────────
+        // 密文 = LZ4Inv 压缩流 XOR 位置密钥流；这一层替代 type-5 的部分 AES，不叠加。
+        // 16 字节一行，第 n 行计数器 ctr = n（u16，所以单块密文上限 1 MiB）。
+        // 固定 lane {0,1,4,7,10,11,13,14} 取种子常量；lane {3,6,9,12} 由 ctr 低字节、
+        // lane {2,5,8,15} 由 ctr 高字节决定：out = S[GfMul(S[b ^ ik], m) ^ ix] ^ ox，
+        // S = CryptoHelper.VFSAESSBox。参数离线从密文结构恢复，详见 endfield-api
+        // docs/结论-热更chunk内bundle解不出.md 第六节。种子是块记录后的小端 u32。
+        public const int Vfs0x80MaxCompressedSize = 65536 * 16;
+
+        private sealed class Vfs0x80Schedule
+        {
+            public readonly byte[] Fixed;
+            public readonly (int Lane, bool High, byte[] Lut)[] Lanes;
+
+            public Vfs0x80Schedule(string fixedHex, (int lane, int m, int ik, int ix, int ox)[] rules)
+            {
+                Fixed = Convert.FromHexString(fixedHex);
+                var s = CryptoHelper.VFSAESSBox;
+                Lanes = rules.Select(r =>
+                {
+                    var lut = new byte[256];
+                    for (int b = 0; b < 256; b++)
+                        lut[b] = (byte)(s[GfMul(s[b ^ r.ik], r.m) ^ r.ix] ^ r.ox);
+                    bool high = r.lane is 2 or 5 or 8 or 15;
+                    return (r.lane, high, lut);
+                }).ToArray();
+            }
+
+            private static int GfMul(int a, int m)
+            {
+                int x2 = ((a << 1) ^ ((a & 0x80) != 0 ? 0x1B : 0)) & 0xFF;
+                return m switch { 1 => a, 2 => x2, 3 => x2 ^ a, _ => throw new ArgumentOutOfRangeException(nameof(m)) };
+            }
+        }
+
+        private static readonly Dictionary<uint, Vfs0x80Schedule> Vfs0x80Seeds = new()
+        {
+            [0x0BDDC1B0] = new("D19A7B0B83A02494BFC86B7C3649EEA6", new[]
+            {
+                (3, 3, 246, 249, 130), (6, 1, 246, 91, 70), (9, 1, 246, 46, 111), (12, 2, 246, 94, 131),
+                (2, 1, 247, 205, 39), (5, 2, 247, 75, 11), (8, 3, 247, 219, 32), (15, 1, 247, 248, 200),
+            }),
+            [0x0BDDC9B0] = new("E84FC80004FB00DE530003AF0040E586", new[]
+            {
+                (3, 3, 3, 4, 113), (6, 1, 3, 83, 116), (9, 1, 3, 239, 160), (12, 2, 3, 90, 2),
+                (2, 1, 57, 162, 83), (5, 2, 57, 49, 78), (8, 3, 57, 133, 219), (15, 1, 57, 108, 43),
+            }),
+        };
+
+        public static bool IsKnown0x80Seed(uint seed) => Vfs0x80Seeds.ContainsKey(seed);
+
+        /// <summary>
+        /// 原地解开一个 0x80 块的 XOR 层（对称，同一调用也能加密）。未知种子或超过 1 MiB 返回 false，buffer 不变。
+        /// </summary>
+        public static bool Decrypt0x80Block(Span<byte> buffer, uint seed)
+        {
+            if (!Vfs0x80Seeds.TryGetValue(seed, out var schedule) || buffer.Length > Vfs0x80MaxCompressedSize)
+                return false;
+            Span<byte> row = stackalloc byte[16];
+            for (int n = 0, offset = 0; offset < buffer.Length; n++, offset += 16)
+            {
+                schedule.Fixed.CopyTo(row);
+                foreach (var (lane, high, lut) in schedule.Lanes)
+                    row[lane] = lut[high ? (n >> 8) & 0xFF : n & 0xFF];
+                int count = Math.Min(16, buffer.Length - offset);
+                for (int j = 0; j < count; j++)
+                    buffer[offset + j] ^= row[j];
+            }
+            return true;
+        }
     }
 
     public static class VFSAES
